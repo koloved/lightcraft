@@ -2,10 +2,11 @@
 //!
 //! Embedding a face costs a model run (tens to hundreds of milliseconds), so each region is embedded once and
 //! remembered, keyed by its photo and its box. The cache file (`face-embeddings-<model id>.bin` in the library folder,
-//! one per model, so switching back to an earlier model does not start over) belongs to one model: its header names the
-//! model and its file hash, and a file made by another model, an older format, or a damaged one is simply ignored and
-//! rebuilt. Embeddings are kept out of the catalog on purpose: they are large, rebuildable, and not comparable between
-//! models.
+//! one per model id, so switching back to an earlier model does not start over) belongs to one `<model id>@<sha256>`
+//! tag. When an existing file carries a different tag (for instance a changed model hash or older format), it is moved
+//! aside to `face-embeddings-<model id>.<hash>[.n].bin` rather than overwritten. Nothing reads or prunes those
+//! archives yet (each file can be up to 1 GiB). Embeddings are kept out of the catalog on purpose: they are large,
+//! rebuildable, and not comparable between models.
 //!
 //! Each face also keeps the box to cut its picture from (its "view"): the detector's box when the detector found the same
 //! face, so every face is shown equally close however loosely or tightly its own region was drawn (a Lightroom box, an
@@ -59,8 +60,10 @@ pub(crate) struct Index {
     file_matches: bool,
     /// Records were dropped ([`Index::forget_photo`]): the cache file is written fresh at the next save.
     rewrite: bool,
-    /// The mismatched cache could not be moved aside (the directory is unwritable); saves retry the move
-    /// before writing and report the failure instead of silently dropping the records.
+    /// The mismatched cache could not be moved aside (e.g. the directory is unwritable); saves for the current
+    /// model retry the move before writing and return the failure instead of dropping pending records (note that
+    /// switching models again via [`Index::reset`] clears any unsaved records of the abandoned model if its own
+    /// flush fails).
     archival_blocked: bool,
     pub path: Option<PathBuf>,
 }
@@ -140,15 +143,7 @@ impl Index {
             // overwritten, so switching never destroys the embeddings already made. The header is read
             // bounded (not the whole file) and a failed rename is logged, not swallowed.
             if let Some(old) = Self::read_cache_tag(&p).filter(|old| old.as_slice() != tag.as_bytes()) {
-                let stem = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-                // never replace an existing archive: pick the first free destination
-                let mut aside = p.with_file_name(format!("{stem}.{:016x}.bin", Self::tag_hash(&old)));
-                for n in 1u32.. {
-                    if !aside.exists() {
-                        break;
-                    }
-                    aside = p.with_file_name(format!("{stem}.{:016x}.{n}.bin", Self::tag_hash(&old)));
-                }
+                let aside = Self::archive_path_for(&p, &old);
                 match std::fs::rename(&p, &aside) {
                     Ok(()) => log::info!("moved aside a faces cache written for another model: {}", aside.display()),
                     Err(e) => {
@@ -173,11 +168,28 @@ impl Index {
         Self::cache_tag(&buf[..n])
     }
 
-    /// A stable hash of a model tag, used to name a cache moved aside.
+    /// A fixed 64-bit FNV-1a hash of a model tag, used to name a cache moved aside.
     fn tag_hash(tag: &[u8]) -> u64 {
-        let mut h = std::hash::DefaultHasher::new();
-        std::hash::Hash::hash(tag, &mut h);
-        std::hash::Hasher::finish(&h)
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in tag {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        h
+    }
+
+    /// First non-existing `face-embeddings-<id>.<hash>[.n].bin` archive path for `tag`.
+    fn archive_path_for(path: &Path, tag: &[u8]) -> PathBuf {
+        let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        let hash = Self::tag_hash(tag);
+        let mut aside = path.with_file_name(format!("{stem}.{hash:016x}.bin"));
+        for n in 1u32.. {
+            if !aside.exists() {
+                break;
+            }
+            aside = path.with_file_name(format!("{stem}.{hash:016x}.{n}.bin"));
+        }
+        aside
     }
 
     /// Retry moving a mismatched cache aside after a failed archival. On success the path is writable
@@ -188,14 +200,7 @@ impl Index {
             return Ok(());
         };
         let old = Self::read_cache_tag(&p).unwrap_or_else(|| self.tag.as_bytes().to_vec());
-        let stem = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-        let mut aside = p.with_file_name(format!("{stem}.{:016x}.bin", Self::tag_hash(&old)));
-        for n in 1u32.. {
-            if !aside.exists() {
-                break;
-            }
-            aside = p.with_file_name(format!("{stem}.{:016x}.{n}.bin", Self::tag_hash(&old)));
-        }
+        let aside = Self::archive_path_for(&p, &old);
         match std::fs::rename(&p, &aside) {
             Ok(()) => {
                 self.archival_blocked = false;
@@ -284,11 +289,6 @@ impl Index {
     /// records were dropped) the whole index is written fresh (atomically). A failure is returned, the records stay
     /// pending.
     pub fn save(&mut self) -> std::io::Result<()> {
-        // a blocked archival is retried before writing; the failure is returned so the pending records
-        // are kept rather than dropped
-        if self.archival_blocked {
-            self.retry_archival()?;
-        }
         let Some(path) = self.path.clone() else {
             self.unsaved.clear();
             self.rewrite = false;
@@ -296,6 +296,11 @@ impl Index {
         };
         if self.unsaved.is_empty() && !self.rewrite {
             return Ok(());
+        }
+        // a blocked archival is retried before writing; the failure is returned so the pending records
+        // are kept rather than dropped
+        if self.archival_blocked {
+            self.retry_archival()?;
         }
         if self.file_matches && !self.rewrite {
             let mut buf = Vec::new();
@@ -645,6 +650,97 @@ mod tests {
         let mut u = Scanned::default();
         u.reset(Some(scan));
         assert!(u.contains(42) && u.contains(43) && u.len() == 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn switching_tags_archives_the_old_cache_without_overwriting_earlier_archives() {
+        let dir = std::env::temp_dir().join(format!("lc-faces-archive-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let emb = dir.join("face-embeddings-m.bin");
+
+        let mut a = Index::default();
+        a.reset("m@v1", 3, Some(emb.clone()));
+        a.insert(1, &rect(0.1), vec![1.0, 0.0, 0.0]);
+        a.save().unwrap();
+        let v1_bytes = std::fs::read(&emb).unwrap();
+
+        // First switch: m@v1 -> m@v2 archives m@v1 with its original contents.
+        a.reset("m@v2", 3, Some(emb.clone()));
+        let archive0 = dir.join(format!("face-embeddings-m.{:016x}.bin", Index::tag_hash(b"m@v1")));
+        assert_eq!(std::fs::read(&archive0).unwrap(), v1_bytes);
+        a.insert(2, &rect(0.2), vec![0.0, 1.0, 0.0]);
+        a.save().unwrap();
+
+        // Switch back to m@v1 and write a smaller/different cache, then switch to m@v2 again:
+        // the second archive of m@v1 must pick `.1.bin` and leave the first archive intact.
+        a.reset("m@v1", 3, Some(emb.clone()));
+        a.insert(3, &rect(0.3), vec![0.0, 0.0, 1.0]);
+        a.save().unwrap();
+        let v1_second = std::fs::read(&emb).unwrap();
+        assert_ne!(v1_second, v1_bytes);
+
+        a.reset("m@v2", 3, Some(emb.clone()));
+        let archive1 = dir.join(format!("face-embeddings-m.{:016x}.1.bin", Index::tag_hash(b"m@v1")));
+        assert_eq!(std::fs::read(&archive0).unwrap(), v1_bytes, "first archive must stay untouched");
+        assert_eq!(std::fs::read(&archive1).unwrap(), v1_second, "second switch picks .1.bin");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_archival_keeps_pending_records_and_retries_on_later_save() {
+        let dir = std::env::temp_dir().join(format!("lc-faces-retry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let emb = dir.join("face-embeddings-m.bin");
+
+        let mut a = Index::default();
+        a.reset("m@v1", 3, Some(emb.clone()));
+        a.insert(1, &rect(0.1), vec![1.0, 0.0, 0.0]);
+        a.save().unwrap();
+        let v1_bytes = std::fs::read(&emb).unwrap();
+
+        // Block renaming `emb` while still allowing `read_cache_tag` to read it (`FILE_SHARE_READ` = 1 on Windows; read-only dir on Unix).
+        #[cfg(windows)]
+        let lock = {
+            use std::os::windows::fs::OpenOptionsExt;
+            Some(std::fs::OpenOptions::new().read(true).share_mode(1).open(&emb).unwrap())
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        }
+
+        a.reset("m@v2", 3, Some(emb.clone()));
+        assert!(a.archival_blocked);
+        // With nothing pending yet, save() is a no-op and does not error.
+        a.save().unwrap();
+
+        // Once records are pending, save() returns Err and keeps both the old cache and unsaved records.
+        a.insert(2, &rect(0.2), vec![0.0, 1.0, 0.0]);
+        assert!(a.save().is_err());
+        assert!(a.has_unsaved());
+        assert_eq!(std::fs::read(&emb).unwrap(), v1_bytes, "old cache must not be overwritten");
+
+        // Unblock archival: next save() moves v1 aside and writes v2.
+        #[cfg(windows)]
+        drop(lock);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        a.save().unwrap();
+        assert!(!a.archival_blocked);
+        assert!(!a.has_unsaved());
+        let archive = dir.join(format!("face-embeddings-m.{:016x}.bin", Index::tag_hash(b"m@v1")));
+        assert_eq!(std::fs::read(&archive).unwrap(), v1_bytes);
+
+        let mut verify = Index::default();
+        verify.reset("m@v2", 3, Some(emb));
+        assert_eq!(verify.get(2, &rect(0.2)).map(|e| e.to_vec()), Some(vec![0.0, 1.0, 0.0]));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
